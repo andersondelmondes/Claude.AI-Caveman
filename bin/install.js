@@ -245,10 +245,8 @@ const PROVIDERS = [
   { id: 'roo',        label: 'Roo Code',            mech: 'npx skills add (roo)',          detect: 'vscode-ext:roo||vscode-ext:rooveterinaryinc.roo-cline||cursor-ext:roo', profile: 'roo' },
   { id: 'augment',    label: 'Augment Code',        mech: 'npx skills add (augment)',      detect: 'vscode-ext:augment||jetbrains-plugin:augment', profile: 'augment' },
 
-  // GitHub Copilot: detected via VS Code / Cursor extension dirs (no `gh` CLI
-  // needed). The old `command:copilot` soft probe never fired for most users
-  // because Copilot ships as an editor extension, not a CLI (issue #336).
-  { id: 'copilot',    label: 'GitHub Copilot',      mech: 'npx skills add (github-copilot)', detect: 'vscode-ext:github.copilot||vscode-ext:github.copilot-chat||cursor-ext:github.copilot', profile: 'github-copilot' },
+  { id: 'copilot',     label: 'GitHub Copilot',      mech: 'npx skills add (github-copilot)', detect: 'vscode-ext:github.copilot||vscode-ext:github.copilot-chat||cursor-ext:github.copilot', profile: 'github-copilot' },
+  { id: 'copilot-cli', label: 'GitHub Copilot CLI',  mech: 'copilot plugin install',          detect: 'copilot-plugin-cli' },
 
   // CLI agents — require the binary. The `||dir:~/.foo` fallbacks were the
   // main source of false positives (warp, kiro, junie etc. leave config dirs
@@ -293,6 +291,12 @@ function hasCmd(cmd) {
     const r = child_process.spawnSync('sh', ['-c', `command -v ${shellEscape(cmd)}`], { stdio: 'ignore' });
     return r.status === 0;
   } catch (_) { return false; }
+}
+
+function hasCopilotPluginCli() {
+  if (!hasCmd('copilot')) return false;
+  const result = captureSpawn('copilot', ['plugin', '--help']);
+  return result.status === 0 && /Manage plugins/i.test(result.stdout || '');
 }
 
 function shellEscape(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
@@ -372,6 +376,7 @@ function detectMatch(spec) {
     let ok = false;
     switch (kind) {
       case 'command':           ok = hasCmd(val); break;
+      case 'copilot-plugin-cli': ok = hasCopilotPluginCli(); break;
       case 'dir':               ok = safeStat(val, 'isDirectory'); break;
       case 'file':              ok = safeStat(val, 'isFile'); break;
       case 'macapp':            ok = macAppPresent(val); break;
@@ -581,6 +586,55 @@ function installGemini(ctx) {
   const r = runSpawn('gemini', ['extensions', 'install', `https://github.com/${REPO}`], null, opts.dryRun);
   if (spawnOk(r)) results.installed.push('gemini');
   else results.failed.push(['gemini', 'gemini extensions install failed']);
+  process.stdout.write('\n');
+}
+
+function getCopilotPluginState(output) {
+  const line = String(output || '').split(/\r?\n/).find(candidate =>
+    /^\s*[•*-]?\s*caveman(?:@(?:caveman|_direct))?(?:\s|\(|$)/i.test(candidate));
+  if (!line) return null;
+  const name = (line.match(/\bcaveman(?:@(?:caveman|_direct))?\b/i) || [])[0];
+  return { name, disabled: /\[disabled\]/i.test(line) };
+}
+
+function installCopilotCli(ctx) {
+  const { say, note, opts, results } = ctx;
+  results.detected++;
+  say('→ GitHub Copilot CLI detected');
+
+  if (!opts.force) {
+    const r = captureSpawn('copilot', ['plugin', 'list']);
+    const plugin = r.status === 0 ? getCopilotPluginState(r.stdout) : null;
+    if (plugin && plugin.disabled) {
+      const enabled = runSpawn(
+        'copilot',
+        ['plugins', 'enable', plugin.name, '--plugin'],
+        null,
+        opts.dryRun,
+      );
+      if (spawnOk(enabled)) {
+        results.installed.push('copilot-cli');
+        note('  enabled existing caveman plugin');
+      } else {
+        results.failed.push(['copilot-cli', 'copilot plugin enable failed']);
+      }
+      process.stdout.write('\n');
+      return;
+    }
+    if (plugin) {
+      note('  caveman plugin already installed (use --force to reinstall)');
+      results.skipped.push(['copilot-cli', 'plugin already installed']);
+      process.stdout.write('\n');
+      return;
+    }
+  }
+  const r = runSpawn('copilot', ['plugin', 'install', REPO], null, opts.dryRun);
+  if (spawnOk(r)) {
+    results.installed.push('copilot-cli');
+    note('  activate with /caveman or add repo instructions with --with-init');
+  } else {
+    results.failed.push(['copilot-cli', 'copilot plugin install failed']);
+  }
   process.stdout.write('\n');
 }
 
@@ -1343,6 +1397,27 @@ function uninstall(ctx) {
     }
   }
 
+  if (hasCopilotPluginCli()) {
+    const probe = captureSpawn('copilot', ['plugin', 'list']);
+    if (probe.status !== 0) {
+      cleanupFailed = true;
+      warn('  could not inspect Copilot CLI plugins; left them untouched');
+    } else {
+      const plugin = getCopilotPluginState(probe.stdout);
+      if (!plugin) {
+        note('  copilot cli plugin not installed — skipping');
+      } else {
+        const result = runSpawn('copilot', ['plugin', 'uninstall', plugin.name], null, opts.dryRun);
+        if (spawnOk(result)) {
+          ok('  removed copilot cli plugin');
+        } else {
+          cleanupFailed = true;
+          warn('  could not remove copilot cli plugin');
+        }
+      }
+    }
+  }
+
   // opencode native install — ownership journal is authority. Never infer
   // ownership from a matching path name; pre-existing user files may use it.
   const ocDir = opencodeConfigDir();
@@ -1622,6 +1697,7 @@ async function main() {
     if (!explicit(prov.id) && !detectMatch(prov.detect)) continue;
     if (prov.id === 'claude')   { await installClaude(ctx); continue; }
     if (prov.id === 'gemini')   { installGemini(ctx); continue; }
+    if (prov.id === 'copilot-cli') { installCopilotCli(ctx); continue; }
     if (prov.id === 'opencode') { installOpencode(ctx); continue; }
     if (prov.id === 'openclaw') { installOpenclaw(ctx); continue; }
     if (prov.id === 'hermes')   { installHermes(ctx); continue; }

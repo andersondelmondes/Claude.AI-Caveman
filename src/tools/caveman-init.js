@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // Embedded so the tool works standalone (npx-style) without the src/rules/ dir.
 // Mirrors src/rules/caveman-activate.md verbatim — keep these in sync.
@@ -57,9 +58,21 @@ function fencedBlock(ruleBody) {
 function writeAtomic(fullPath, content) {
   const dir = path.dirname(fullPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(fullPath)}.${process.pid}.tmp`);
+  const tmp = path.join(
+    dir,
+    `.${path.basename(fullPath)}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`,
+  );
+  let fd;
   try {
-    fs.writeFileSync(tmp, content, { mode: 0o644 });
+    const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    fd = fs.openSync(
+      tmp,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+      0o644,
+    );
+    fs.writeFileSync(fd, content);
+    fs.closeSync(fd);
+    fd = undefined;
     // rename onto an existing target needs DELETE access and no other handle
     // without FILE_SHARE_DELETE — OneDrive/Dropbox sync and AV scanners hold
     // exactly those, and the plain writeFileSync this replaced did not. Retry
@@ -77,10 +90,52 @@ function writeAtomic(fullPath, content) {
       }
     }
   } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
     try { fs.unlinkSync(tmp); } catch (_) {}
     throw error;
   }
 }
+
+function getSafeRepoFilePath(root, relative) {
+  const realRoot = fs.realpathSync(path.resolve(root));
+  const target = path.resolve(realRoot, relative);
+  const check = path.relative(realRoot, target);
+  if (check === '..' || check.startsWith(`..${path.sep}`) || path.isAbsolute(check)) {
+    throw new Error(`path escapes repository: ${relative}`);
+  }
+
+  const parts = check.split(path.sep);
+  let current = realRoot;
+  for (let index = 0; index < parts.length; index++) {
+    current = path.join(current, parts[index]);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (error.code === 'ENOENT') break;
+      throw error;
+    }
+    if (stat.isSymbolicLink()) throw new Error(`symbolic-link path refused: ${current}`);
+    if (index < parts.length - 1 && !stat.isDirectory()) {
+      throw new Error(`non-directory path component refused: ${current}`);
+    }
+    if (index === parts.length - 1 && !stat.isFile()) {
+      throw new Error(`non-file settings target refused: ${current}`);
+    }
+  }
+  return target;
+}
+
+function isObjectRecord(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+const REPO = 'JuliusBrussee/caveman';
+const COPILOT_CLI_SETTINGS_FILE = '.github/copilot/settings.json';
+const COPILOT_MARKETPLACE_KEY = 'caveman';
+const COPILOT_PLUGIN_KEY = 'caveman@caveman';
 
 // OpenClaw is a global workspace tool (not per-repo) and needs two write
 // targets — a skill folder + a SOUL.md bootstrap block. The shared helper
@@ -89,6 +144,14 @@ function writeAtomic(fullPath, content) {
 function loadOpenclawHelper() {
   try {
     return require(path.join(__dirname, '..', '..', 'bin', 'lib', 'openclaw.js'));
+  } catch (_) { return null; }
+}
+
+// bin/lib/settings.js gives a JSONC-tolerant read; lazy-loaded like the
+// openclaw helper so the standalone curl|node path still works without it.
+function loadSettingsHelper() {
+  try {
+    return require(path.join(__dirname, '..', '..', 'bin', 'lib', 'settings.js'));
   } catch (_) { return null; }
 }
 
@@ -105,6 +168,8 @@ const AGENTS = [
   { id: 'copilot',  file: '.github/copilot-instructions.md',
     frontmatter: '',
     mode: 'append' },
+  { id: 'copilot-cli', file: COPILOT_CLI_SETTINGS_FILE,
+    installer: 'copilotCliSettings' },
   { id: 'opencode', file: '.opencode/AGENTS.md',
     frontmatter: '',
     mode: 'append' },
@@ -130,6 +195,9 @@ function loadRuleBody() {
 function processAgent(agent, targetDir, ruleBody, opts) {
   if (agent.installer === 'openclaw') {
     return processOpenclaw(opts);
+  }
+  if (agent.installer === 'copilotCliSettings') {
+    return processCopilotCliSettings(targetDir, opts);
   }
   const fullPath = path.join(targetDir, agent.file);
   const exists = fs.existsSync(fullPath);
@@ -228,6 +296,90 @@ function processOpenclaw(opts) {
   return { status: 'installed', label: '+', detail: helper.resolveWorkspace() };
 }
 
+function processCopilotCliSettings(targetDir, opts) {
+  let fullPath;
+  try {
+    fullPath = getSafeRepoFilePath(targetDir, COPILOT_CLI_SETTINGS_FILE);
+  } catch (error) {
+    return { status: 'skipped-unsafe-path', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (${error.message})` };
+  }
+  const existed = fs.existsSync(fullPath);
+  const meta = {};
+  const settings = readCopilotSettings(fullPath, meta);
+  if (settings === null) {
+    return { status: 'skipped-unparseable', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (not valid JSON — left untouched)` };
+  }
+  if (meta.jsonc) {
+    return { status: 'skipped-jsonc', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (contains comments — left untouched)` };
+  }
+  if (!isObjectRecord(settings)) {
+    return { status: 'skipped-unparseable', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (expected a JSON object — left untouched)` };
+  }
+  if (
+    settings.extraKnownMarketplaces !== undefined &&
+    !isObjectRecord(settings.extraKnownMarketplaces)
+  ) {
+    return { status: 'skipped-unparseable', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (extraKnownMarketplaces must be an object)` };
+  }
+  if (settings.enabledPlugins !== undefined && !isObjectRecord(settings.enabledPlugins)) {
+    return { status: 'skipped-unparseable', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (enabledPlugins must be an object)` };
+  }
+
+  const marketplaces = settings.extraKnownMarketplaces || {};
+  const plugins = settings.enabledPlugins || {};
+
+  const mkt = marketplaces[COPILOT_MARKETPLACE_KEY];
+  if (mkt !== undefined && (
+    !isObjectRecord(mkt) ||
+    !isObjectRecord(mkt.source) ||
+    mkt.source.source !== 'github' ||
+    mkt.source.repo !== REPO
+  )) {
+    return { status: 'skipped-conflicting-marketplace', label: '?',
+      detail: `${COPILOT_CLI_SETTINGS_FILE} (caveman marketplace points elsewhere)` };
+  }
+
+  const marketplaceSet = mkt && mkt.source.source === 'github' && mkt.source.repo === REPO;
+  const pluginSet = plugins[COPILOT_PLUGIN_KEY] === true;
+  if (marketplaceSet && pluginSet) {
+    return { status: 'skipped-already-installed', label: '=' };
+  }
+
+  if (!opts.dryRun) {
+    marketplaces[COPILOT_MARKETPLACE_KEY] = {
+      ...(mkt || {}),
+      source: {
+        ...((mkt && mkt.source) || {}),
+        source: 'github',
+        repo: REPO,
+      },
+    };
+    plugins[COPILOT_PLUGIN_KEY] = true;
+    settings.extraKnownMarketplaces = marketplaces;
+    settings.enabledPlugins = plugins;
+    writeAtomic(fullPath, JSON.stringify(settings, null, 2) + '\n');
+  }
+  return existed
+    ? { status: 'appended', label: '~' }
+    : { status: 'added', label: '+' };
+}
+
+function readCopilotSettings(p, meta) {
+  const helper = loadSettingsHelper();
+  if (helper && typeof helper.readSettings === 'function') return helper.readSettings(p, meta);
+  if (!fs.existsSync(p)) return {};
+  let raw;
+  try { raw = fs.readFileSync(p, 'utf8'); } catch (_) { return null; }
+  if (!raw.trim()) return {};
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
 function parseArgs(argv) {
   const opts = { dryRun: false, force: false, only: null, target: process.cwd() };
   for (let i = 0; i < argv.length; i++) {
@@ -301,4 +453,4 @@ function main() {
 // no-ops with exit code 0 — the worst kind of failure.
 if (require.main === module || (!require.main && module.id === '[stdin]')) main();
 
-module.exports = { processAgent, loadRuleBody, AGENTS, SENTINEL, RULE_BODY };
+module.exports = { processAgent, processCopilotCliSettings, loadRuleBody, AGENTS, SENTINEL, RULE_BODY };
